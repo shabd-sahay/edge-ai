@@ -1,0 +1,64 @@
+import argparse
+import json
+import os
+import time
+
+import torch
+import torch.nn as nn
+
+from data import get_loaders, seed_everything
+from models import make_teacher, accuracy
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--max-batches", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--out", default="models/teacher.pt")
+    args = parser.parse_args()
+
+    seed_everything()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("device:", device)
+    if device.type == "cuda":
+        print("gpu:", torch.cuda.get_device_name(0))
+
+    train_loader, val_loader, test_loader = get_loaders(128, num_workers=args.workers)
+    net = make_teacher().to(device)
+    loss_fn = nn.CrossEntropyLoss()
+    opt = torch.optim.SGD(net.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=0.0)
+
+    log = []
+    start = time.perf_counter()
+    for epoch in range(args.epochs):
+        net.train()
+        loss_sum, steps = 0.0, 0
+        for i, (x, y) in enumerate(train_loader):
+            if args.max_batches and i >= args.max_batches:
+                break
+            x, y = x.to(device), y.to(device)
+            opt.zero_grad()
+            loss = loss_fn(net(x), y)
+            loss.backward()
+            opt.step()
+            loss_sum += loss.item()
+            steps += 1
+        sched.step()
+        val_acc = accuracy(net, val_loader, device)
+        log.append({"epoch": epoch + 1, "train_loss": loss_sum / steps, "val_acc": val_acc})
+        print(log[-1])
+
+    test_acc = accuracy(net, test_loader, device)
+    train_time = time.perf_counter() - start
+    print("test acc:", test_acc, "train time (s):", train_time)
+
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    torch.save(net.state_dict(), args.out)
+    with open(args.out.replace(".pt", "_log.json"), "w") as f:
+        json.dump({"test_acc": test_acc, "train_time_s": train_time, "history": log}, f)
+
+
+if __name__ == "__main__":
+    main()
